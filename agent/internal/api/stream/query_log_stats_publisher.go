@@ -7,20 +7,32 @@ import (
 	"sync"
 	"time"
 
-	"clickhouse-ops/internal/clickhouse/repository"
 	"clickhouse-ops/internal/api/v1/models"
+	"clickhouse-ops/internal/clickhouse/repository"
 	"clickhouse-ops/internal/logger"
 )
 
 const (
 	defaultStatsPollInterval = 2 * time.Second
 	defaultStatsQueryTimeout = 5 * time.Second
+
+	// queryLogSettleDelay is how long after a range ends its query_log counts can still change
+	// (query_log is flushed asynchronously). Ranges that ended earlier than this are treated as
+	// closed: their finished/error counts are fetched once and reused.
+	queryLogSettleDelay = time.Minute
 )
 
-// QueryLogStatsPublisher continuously publishes query log stats to the broadcaster
-// Stats are personalized per user and filter combination
+// QueryLogStatsSource is the data source used by QueryLogStatsPublisher.
+type QueryLogStatsSource interface {
+	GetRunningCount(ctx context.Context, filter repository.QueryLogFilter) (int64, error)
+	GetLogCounts(ctx context.Context, filter repository.QueryLogFilter) (finished int64, failed int64, err error)
+}
+
+// QueryLogStatsPublisher publishes query log stats to the broadcaster.
+// One background poller runs per user+filter combination, and only while at least one
+// subscriber holds it (see Acquire).
 type QueryLogStatsPublisher struct {
-	repo        *repository.QueryLogRepository
+	source      QueryLogStatsSource
 	broadcaster *Broadcaster
 	logger      *logger.Logger
 
@@ -28,10 +40,17 @@ type QueryLogStatsPublisher struct {
 	queryTimeout time.Duration
 
 	mu     sync.Mutex
-	active map[string]context.CancelFunc // key: "userID:filterKey"
+	active map[string]*statsPoller // key: "userID:filterKey"
 }
 
-// FilterKey represents a unique combination of filters
+type statsPoller struct {
+	cancel context.CancelFunc
+	refs   int
+}
+
+// FilterKey represents a unique combination of filters.
+// For relative ranges (RangePreset set) From/To are empty: the window slides with time,
+// so every viewer of e.g. "last 1h" shares one poller.
 type FilterKey struct {
 	Node        string
 	User        string
@@ -48,51 +67,87 @@ func (f FilterKey) Key() string {
 	return string(data)
 }
 
+// NewFilterKey builds the poller/topic key for a filter.
+func NewFilterKey(filter repository.QueryLogFilter) FilterKey {
+	key := FilterKey{
+		Node:        filter.Node,
+		User:        filter.User,
+		Search:      filter.Search,
+		Last:        filter.RangePreset,
+		RangePreset: filter.RangePreset,
+	}
+	if filter.RangePreset == "" {
+		key.From = filter.From.Format(time.RFC3339)
+		key.To = filter.To.Format(time.RFC3339)
+	}
+	return key
+}
+
 // NewQueryLogStatsPublisher creates a query log stats publisher tied to a broadcaster
-func NewQueryLogStatsPublisher(repo *repository.QueryLogRepository, broadcaster *Broadcaster, log *logger.Logger, pollInterval time.Duration) *QueryLogStatsPublisher {
+func NewQueryLogStatsPublisher(source QueryLogStatsSource, broadcaster *Broadcaster, log *logger.Logger, pollInterval time.Duration) *QueryLogStatsPublisher {
 	if pollInterval <= 0 {
 		pollInterval = defaultStatsPollInterval
 	}
 
 	return &QueryLogStatsPublisher{
-		repo:         repo,
+		source:       source,
 		broadcaster:  broadcaster,
 		logger:       log,
 		pollInterval: pollInterval,
 		queryTimeout: defaultStatsQueryTimeout,
-		active:       make(map[string]context.CancelFunc),
+		active:       make(map[string]*statsPoller),
 	}
 }
 
-// EnsurePublisher guarantees that a background publisher runs for the user+filter combination
-func (p *QueryLogStatsPublisher) EnsurePublisher(userID string, filter repository.QueryLogFilter) {
+// Acquire makes sure a poller runs for the user+filter combination and registers the caller
+// as one of its holders. The returned release func must be called when the caller (an SSE
+// connection) goes away; the poller stops when its last holder releases it.
+// release is idempotent.
+func (p *QueryLogStatsPublisher) Acquire(userID string, filter repository.QueryLogFilter) (release func()) {
 	if userID == "" {
-		return
+		return func() {}
 	}
 
-	filterKey := FilterKey{
-		Node:        filter.Node,
-		User:        filter.User,
-		Search:      filter.Search,
-		Last:        filter.RangePreset,
-		From:        filter.From.Format(time.RFC3339),
-		To:          filter.To.Format(time.RFC3339),
-		RangePreset: filter.RangePreset,
-	}
-
+	filterKey := NewFilterKey(filter)
 	key := fmt.Sprintf("%s:%s", userID, filterKey.Key())
 
 	p.mu.Lock()
-	if _, exists := p.active[key]; exists {
-		p.mu.Unlock()
-		return
+	poller, exists := p.active[key]
+	if !exists {
+		ctx, cancel := context.WithCancel(context.Background())
+		poller = &statsPoller{cancel: cancel}
+		p.active[key] = poller
+		go p.runPublisher(ctx, userID, filterKey, filter)
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	p.active[key] = cancel
+	poller.refs++
 	p.mu.Unlock()
 
-	go p.runPublisher(ctx, userID, filterKey, filter)
+	var once sync.Once
+	return func() {
+		once.Do(func() { p.release(key, poller) })
+	}
+}
+
+func (p *QueryLogStatsPublisher) release(key string, poller *statsPoller) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	poller.refs--
+	if poller.refs > 0 {
+		return
+	}
+	poller.cancel()
+	// The entry may already have been replaced or removed by Stop/StopPublisher.
+	if p.active[key] == poller {
+		delete(p.active, key)
+	}
+}
+
+// ActiveCount returns the number of running pollers.
+func (p *QueryLogStatsPublisher) ActiveCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.active)
 }
 
 // Stop stops all publishers
@@ -100,27 +155,83 @@ func (p *QueryLogStatsPublisher) Stop() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	for key, cancel := range p.active {
-		cancel()
+	for key, poller := range p.active {
+		poller.cancel()
 		delete(p.active, key)
 	}
 }
 
-// StopPublisher stops a specific publisher for user+filter combination
+// StopPublisher stops a specific publisher for user+filter combination regardless of holders.
 func (p *QueryLogStatsPublisher) StopPublisher(userID string, filterKey FilterKey) {
 	key := fmt.Sprintf("%s:%s", userID, filterKey.Key())
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if cancel, exists := p.active[key]; exists {
-		cancel()
+	if poller, exists := p.active[key]; exists {
+		poller.cancel()
 		delete(p.active, key)
 	}
 }
 
+// runPublisher polls stats until ctx is cancelled.
+//   - Relative ranges (RangePreset set) keep their width and slide to "now" on every tick.
+//   - Absolute ranges that ended more than queryLogSettleDelay ago are closed: their
+//     query_log counts cannot change, so they are fetched once and only the running
+//     count (system.processes) is polled afterwards.
 func (p *QueryLogStatsPublisher) runPublisher(ctx context.Context, userID string, filterKey FilterKey, filter repository.QueryLogFilter) {
-	p.publishOnce(userID, filterKey, filter)
+	window := filter.To.Sub(filter.From)
+	topic := QueryLogStatsTopic(userID, filterKey)
+
+	var (
+		cachedFinished, cachedFailed int64
+		haveCached                   bool
+	)
+
+	tick := func() {
+		current := filter
+		if current.RangePreset != "" {
+			current.To = time.Now().UTC().Truncate(time.Second)
+			current.From = current.To.Add(-window)
+		}
+		closedRange := current.RangePreset == "" && time.Since(current.To) > queryLogSettleDelay
+
+		queryCtx, cancel := context.WithTimeout(ctx, p.queryTimeout)
+		defer cancel()
+
+		stats := models.QueryLogStatsResponse{}
+		running, err := p.source.GetRunningCount(queryCtx, current)
+		if err == nil {
+			stats.Running = running
+			if closedRange && haveCached {
+				stats.Finished, stats.Error = cachedFinished, cachedFailed
+			} else {
+				stats.Finished, stats.Error, err = p.source.GetLogCounts(queryCtx, current)
+				if err == nil && closedRange {
+					cachedFinished, cachedFailed, haveCached = stats.Finished, stats.Error, true
+				}
+			}
+		}
+
+		if ctx.Err() != nil {
+			// Released while querying: nobody is listening any more.
+			return
+		}
+
+		if err != nil && p.logger != nil {
+			p.logger.Errorf("Failed to fetch query log stats for user %s: %v", userID, err)
+		}
+
+		p.broadcaster.Publish(Event{
+			Topic:        topic,
+			Payload:      stats,
+			Err:          err,
+			TargetUserID: userID,
+			BroadcastAt:  time.Now().UTC(),
+		})
+	}
+
+	tick()
 	ticker := time.NewTicker(p.pollInterval)
 	defer ticker.Stop()
 
@@ -129,33 +240,9 @@ func (p *QueryLogStatsPublisher) runPublisher(ctx context.Context, userID string
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			p.publishOnce(userID, filterKey, filter)
+			tick()
 		}
 	}
-}
-
-func (p *QueryLogStatsPublisher) publishOnce(userID string, filterKey FilterKey, filter repository.QueryLogFilter) {
-	queryCtx, cancel := context.WithTimeout(context.Background(), p.queryTimeout)
-	stats, err := p.repo.GetStats(queryCtx, filter)
-	cancel()
-
-	if err != nil && p.logger != nil {
-		p.logger.Errorf("Failed to fetch query log stats for user %s: %v", userID, err)
-	}
-
-	var payload interface{}
-	if stats.Running >= 0 || stats.Finished >= 0 || stats.Error >= 0 {
-		payload = stats
-	}
-
-	topic := QueryLogStatsTopic(userID, filterKey)
-	p.broadcaster.Publish(Event{
-		Topic:        topic,
-		Payload:      payload,
-		Err:          err,
-		TargetUserID: userID,
-		BroadcastAt:  time.Now().UTC(),
-	})
 }
 
 // QueryLogStatsTopic returns a broadcaster topic for the user+filter stats stream
@@ -180,4 +267,3 @@ func DecodeQueryLogStatsPayload(event Event) (*models.QueryLogStatsResponse, boo
 
 	return nil, false
 }
-
