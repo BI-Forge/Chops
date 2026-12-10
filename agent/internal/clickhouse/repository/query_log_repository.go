@@ -13,6 +13,8 @@ import (
 	chmodels "clickhouse-ops/internal/clickhouse/models"
 	"clickhouse-ops/internal/config"
 	"clickhouse-ops/internal/logger"
+
+	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 )
 
 const (
@@ -359,45 +361,63 @@ WHERE %s`, whereClause)
 
 // GetStats returns query count statistics by status (running, finished, error).
 func (r *QueryLogRepository) GetStats(ctx context.Context, filter QueryLogFilter) (apimodels.QueryLogStatsResponse, error) {
-	conn, err := getConnection(filter.Node)
+	running, err := r.GetRunningCount(ctx, filter)
 	if err != nil {
 		return apimodels.QueryLogStatsResponse{}, err
 	}
 
-	if err := checkTableExists(ctx, conn, "system.query_log"); err != nil {
+	finished, failed, err := r.GetLogCounts(ctx, filter)
+	if err != nil {
 		return apimodels.QueryLogStatsResponse{}, err
 	}
+
+	return apimodels.QueryLogStatsResponse{
+		Running:  running,
+		Finished: finished,
+		Error:    failed,
+	}, nil
+}
+
+// GetRunningCount counts currently running queries from system.processes.
+// Only user and search filters apply; the time range does not.
+func (r *QueryLogRepository) GetRunningCount(ctx context.Context, filter QueryLogFilter) (int64, error) {
+	conn, err := getConnection(filter.Node)
+	if err != nil {
+		return 0, err
+	}
+
 	if err := checkTableExists(ctx, conn, "system.processes"); err != nil {
-		return apimodels.QueryLogStatsResponse{}, err
+		return 0, err
 	}
 
-	// Build base WHERE clause for stats (without status filter, as we need all queries for stats)
-	baseWhere, baseArgs := r.buildStatsWhereClause(filter)
-
-	stats := apimodels.QueryLogStatsResponse{}
-
-	// Count running queries from system.processes (faster than query_log)
 	runningWhere, runningArgs := r.buildProcessesWhereClause(filter)
 	runningQuery := fmt.Sprintf(`
 SELECT count()
 FROM system.processes
 WHERE %s`, runningWhere)
 
-	rows, err := conn.Query(ctx, runningQuery, runningArgs...)
+	count, err := scanCount(ctx, conn, runningQuery, runningArgs)
 	if err != nil {
-		return apimodels.QueryLogStatsResponse{}, fmt.Errorf("failed to count running queries: %w", err)
+		return 0, fmt.Errorf("failed to count running queries: %w", err)
 	}
-	if rows.Next() {
-		var count uint64
-		if err := rows.Scan(&count); err != nil {
-			rows.Close()
-			return apimodels.QueryLogStatsResponse{}, fmt.Errorf("failed to scan running count: %w", err)
-		}
-		stats.Running = int64(count)
-	}
-	rows.Close()
+	return count, nil
+}
 
-	// Count finished queries: QueryFinish with exception_code = 0 or NULL
+// GetLogCounts counts finished and failed queries in system.query_log for the filter's time range.
+func (r *QueryLogRepository) GetLogCounts(ctx context.Context, filter QueryLogFilter) (finished int64, failed int64, err error) {
+	conn, err := getConnection(filter.Node)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	if err := checkTableExists(ctx, conn, "system.query_log"); err != nil {
+		return 0, 0, err
+	}
+
+	// Base WHERE clause for stats (without status filter, as we need all queries for stats)
+	baseWhere, baseArgs := r.buildStatsWhereClause(filter)
+
+	// Finished queries: QueryFinish with exception_code = 0 or NULL
 	finishedQuery := fmt.Sprintf(`
 SELECT count()
 FROM system.query_log
@@ -405,44 +425,41 @@ WHERE type = 'QueryFinish'
 	AND (exception_code = 0 OR exception_code IS NULL)
 	AND %s`, baseWhere)
 
-	// Count error queries: QueryFinish with exception_code != 0
+	// Error queries: exception_code != 0
 	errorQuery := fmt.Sprintf(`
 SELECT count()
 FROM system.query_log
 WHERE exception_code != 0
 	AND %s`, baseWhere)
 
-	// Execute finished count
-	rows, err = conn.Query(ctx, finishedQuery, baseArgs...)
+	finished, err = scanCount(ctx, conn, finishedQuery, baseArgs)
 	if err != nil {
-		return apimodels.QueryLogStatsResponse{}, fmt.Errorf("failed to count finished queries: %w", err)
+		return 0, 0, fmt.Errorf("failed to count finished queries: %w", err)
 	}
-	if rows.Next() {
-		var count uint64
-		if err := rows.Scan(&count); err != nil {
-			rows.Close()
-			return apimodels.QueryLogStatsResponse{}, fmt.Errorf("failed to scan finished count: %w", err)
-		}
-		stats.Finished = int64(count)
-	}
-	rows.Close()
 
-	// Execute error count
-	rows, err = conn.Query(ctx, errorQuery, baseArgs...)
+	failed, err = scanCount(ctx, conn, errorQuery, baseArgs)
 	if err != nil {
-		return apimodels.QueryLogStatsResponse{}, fmt.Errorf("failed to count error queries: %w", err)
+		return 0, 0, fmt.Errorf("failed to count error queries: %w", err)
 	}
-	if rows.Next() {
-		var count uint64
-		if err := rows.Scan(&count); err != nil {
-			rows.Close()
-			return apimodels.QueryLogStatsResponse{}, fmt.Errorf("failed to scan error count: %w", err)
-		}
-		stats.Error = int64(count)
-	}
-	rows.Close()
 
-	return stats, nil
+	return finished, failed, nil
+}
+
+// scanCount runs a single-value count() query.
+func scanCount(ctx context.Context, conn driver.Conn, query string, args []any) (int64, error) {
+	rows, err := conn.Query(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+
+	var count uint64
+	if rows.Next() {
+		if err := rows.Scan(&count); err != nil {
+			return 0, err
+		}
+	}
+	return int64(count), rows.Err()
 }
 
 func (r *QueryLogRepository) buildWhereClause(filter QueryLogFilter) (string, []any) {

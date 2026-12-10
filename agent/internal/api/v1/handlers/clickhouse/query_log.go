@@ -343,23 +343,17 @@ func (h *QueryLogHandler) StreamQueryLogStats(c *gin.Context) {
 	ctx, cancel := context.WithCancel(c.Request.Context())
 	defer cancel()
 
-	// Create filter key for topic
-	filterKey := stream.FilterKey{
-		Node:        filter.Node,
-		User:        filter.User,
-		Search:      filter.Search,
-		Last:        filter.RangePreset,
-		From:        filter.From.Format(time.RFC3339),
-		To:          filter.To.Format(time.RFC3339),
-		RangePreset: filter.RangePreset,
-	}
+	filterKey := stream.NewFilterKey(filter)
 
-	// Ensure publisher is running for this user+filter combination
-	h.statsPublisher.EnsurePublisher(userID, filter)
-
+	// Subscribe before the poller starts so its first event is not missed.
 	topic := stream.QueryLogStatsTopic(userID, filterKey)
 	updates, unsubscribe := h.broadcaster.Subscribe(ctx, topic, userID)
 	defer unsubscribe()
+
+	// Hold the poller for this user+filter only while this connection is open:
+	// it stops once the last connection using it releases it.
+	release := h.statsPublisher.Acquire(userID, filter)
+	defer release()
 
 	// Send initial connection message
 	c.SSEvent("message", gin.H{"status": "connected", "user_id": userID, "filter": filterKey})
